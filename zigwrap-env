@@ -1,0 +1,805 @@
+#!/bin/sh
+# zigwrap-env - 古い FreeBSD / glibc 向けに zig でビルドするための「計画」を作る
+#
+# target / sysroot / shim が決まると、次を用意する（結果はキャッシュされる）。
+#   ZIGWRAP_LIBC_FILE     ZIG_LIBC 用の txt（FreeBSD+sysroot のとき。shim のヘッダー込み）
+#   ZIGWRAP_SHIM_OBJECTS  shim の実装（src/*.c）を target 向けにビルドした .o（リンクに足す）
+#   ZIGWRAP_COMPILE_ARGS  コンパイルに足す引数（-isystem, -I）
+#   ZIGWRAP_LINK_ARGS     リンクに足す引数（-L と sysroot 内の lib の実体パス）
+#
+# 使い方
+#   zigwrap-env cc|c++ [opts] -- <zig cc の引数...>   計画を作って zig cc / zig c++ を実行（zigwrap の実体）
+#   zigwrap-env run [opts] -- <コマンド> [引数...]     計画を作り、ZIGWRAP_* を環境に足してコマンドを実行
+#                                                     （例: zig build -Dtarget=...）
+#   zigwrap-env [opts] [-target T] [--sysroot S]       計画を標準出力に出す
+#   zigwrap-env --list-shims | --clean | --help
+#   opts: --format=sh|zig-args|json（出力モード用）  --shims="a b"  --force（計画を作り直す）
+#
+# target / sysroot の決め方（後のものが勝つ）
+#   ZIGWRAP_TARGET / ZIGWRAP_SYSROOT < ZIGWRAP_EXTRA_FLAGS 内の -target / --sysroot
+#   < コマンドライン（-target T、--target=T、-Dtarget=T、--sysroot S、--sysroot=S）
+#
+# 方針
+#   FreeBSD ターゲット: 実機世代の sysroot が必須（ZIGWRAP_ALLOW_NO_SYSROOT=1 で検証用に許可）
+#                       sysroot は初回に直す（絶対シンボリックリンク、リンカスクリプト、ss_sp の型。元は *.orig）
+#   Linux ターゲット:   sysroot は使わない（zig 同梱の glibc スタブを使う）
+#   target が見つからない: cc/c++ は素通し、run は計画なしでそのまま実行
+#
+# shim: $ZIGWRAP_SHIM_DIR/<名前>/ の中身（すべて任意）
+#   include/...    宣言（src が有効になった shim は自動で有効。追加分だけの断片。#include_next は書かない）。同名のヘッダーを複数の shim が持ってよい
+#                  （zigwrap-env が転送ヘッダーにまとめる）。FreeBSD+sysroot では zig 内部の libc++ 等のビルドにも効かせる
+#   src/*.c        実装。target 向けにビルドして、リンクに足す
+#   probe.c        これが target 向けにリンクできれば、この shim は使わない（libc の外のシンボル用。provides.txt の代わり）
+#   provides.txt   この shim が定義するシンボル名（空白か改行区切り、# 以降はコメント）
+#                  target の libc が全部持っていれば、この shim は使わない
+#                  （無ければ常に使う。src があるのに無いと警告）
+#   README.md      説明（1行目が --list-shims に出る）
+#   名前に -linux を含む   -> Linux ターゲットのときだけ有効
+#   名前に -freebsd を含む -> FreeBSD ターゲットのときだけ有効
+#   どちらも含まない       -> OS に関係なく有効
+#
+# 環境変数
+#   ZIGWRAP_SHIMS            空なら全shimを自動選択（ZIGWRAP_AUTO_SHIMS=0で無効。src/ が要るものは include/ も有効）。名前を書いたものは include/ を常に有効（header のみの shim はこれで使う）
+#   ZIGWRAP_EXTRA_FLAGS      cc/c++ で常に足すフラグ（-target / --sysroot もここに書いてよい）
+#   ZIGWRAP_TARGET           target の既定値
+#   ZIGWRAP_SYSROOT          sysroot の既定値
+#   ZIGWRAP_SYSROOT_LIBS     FreeBSD sysroot 内の lib<名前>.so を絶対パスで渡す（例: "execinfo util"）
+#   ZIGWRAP_SHIM_DIR         shim の置き場（既定: このスクリプトの隣の shims/）
+#   ZIGWRAP_CACHE_DIR        生成物の置き場（既定: このスクリプトの隣の .cache/）
+#   ZIGWRAP_NO_ISYSTEM=1     sysroot の -isystem を付けない（検証用）
+#   ZIGWRAP_NO_HOST_DIRS=1   Linux ターゲットで、ホストの /usr/include と /usr/lib を（最低優先で）足さない
+#   ZIGWRAP_ALLOW_NO_SYSROOT=1  FreeBSD ターゲットで sysroot なしを許可する
+#   ZIGWRAP_VERBOSE=1        実行するコマンドと経過を標準エラーに出す
+#   ZIGWRAP_DRY_RUN=1        cc/c++/run で、実行せずに内容を表示する
+# 注意: パスに空白を含めないこと
+
+case "$0" in
+    */*) SELF=$0 ;;
+    *)   SELF=$(command -v "$0") ;;
+esac
+SELF=$(readlink -f "$SELF" 2>/dev/null || printf '%s' "$SELF")
+MYDIR=$(cd "$(dirname "$SELF")" && pwd)
+SHIM_DIR=${ZIGWRAP_SHIM_DIR:-$MYDIR/shims}
+CACHE_ROOT=${ZIGWRAP_CACHE_DIR:-$MYDIR/.cache}
+
+log()  { [ -n "$ZIGWRAP_VERBOSE" ] && echo "$@" >&2; return 0; }
+warn() { echo "zigwrap-env: warning: $*" >&2; }
+fail() { echo "zigwrap-env: $*" >&2; exit 1; }
+
+# ---- ロック（mkdir は POSIX で原子的。Linux でも FreeBSD でも同じ実装で動くので flock / lockf は使わない） ----
+HELD_LOCKS=""
+release_locks() {
+    for _l in $HELD_LOCKS; do rm -rf "$_l"; done
+    HELD_LOCKS=""
+}
+trap release_locks EXIT
+trap 'exit 1' INT TERM
+
+lock_acquire() {   # $1=ロック用ディレクトリ。取れるまで待つ。持ち主のプロセスがいなければ古いロックとみなして消す
+    _n=0
+    while ! mkdir "$1" 2>/dev/null; do
+        _p=$(cat "$1/pid" 2>/dev/null)
+        if [ -n "$_p" ] && ! kill -0 "$_p" 2>/dev/null; then
+            log "[zigwrap-env] removing stale lock: $1 (pid $_p is gone)"
+            rm -rf "$1"
+            continue
+        fi
+        _n=$((_n + 1))
+        [ "$_n" -gt 600 ] && fail "timed out waiting for lock: $1 (if it is stale, remove it by hand)"
+        sleep 1
+    done
+    echo $$ > "$1/pid"
+    HELD_LOCKS="$HELD_LOCKS $1"
+}
+lock_release() {
+    rm -rf "$1"
+    _new=""
+    for _l in $HELD_LOCKS; do [ "$_l" = "$1" ] || _new="$_new $_l"; done
+    HELD_LOCKS=$_new
+}
+
+# ---- sysroot 側のマーカー（すべて $SYSROOT/zigwrap/ にまとめる） ----
+marker_ok() {   # $1=マーカー名 $2=期待する内容
+    [ "$(cat "$ZW_DIR/$1" 2>/dev/null)" = "$2" ]
+}
+
+sysroot_symbol_libs() {   # シンボルを調べる共有ライブラリ（実体）。既定は c sys thr m と ZIGWRAP_SYSROOT_LIBS
+    for _name in c sys thr m $ZIGWRAP_SYSROOT_LIBS; do
+        for _d in lib usr/lib usr/local/lib; do
+            for _f in "$SYSROOT/$_d/lib$_name.so".[0-9]*; do
+                [ -f "$_f" ] && echo "$_f"
+            done
+        done
+    done | sort -u
+}
+
+libs_sig() {   # 対象ライブラリの内容が変わったら変わる値
+    for _f in $(sysroot_symbol_libs); do cksum "$_f"; done | cksum
+}
+
+dump_defined_syms() {   # $1=共有ライブラリ。定義済みシンボル名を出力（バージョン接尾辞と FBSDprivate は除く）
+    { readelf -W --dyn-syms "$1" 2>/dev/null || readelf -W -s "$1" 2>/dev/null; } |
+        awk '$1 ~ /^[0-9]+:$/ && $7 != "UND" && $7 != "ABS" && $8 != "" && $8 !~ /@FBSDprivate/ { sub(/@.*/, "", $8); print $8 }'
+}
+
+ensure_symbols() {   # sysroot の libc 群が定義しているシンボルの一覧を $SYSROOT/zigwrap/symbols.txt に作る
+    command -v readelf >/dev/null 2>&1 || fail "readelf is required to inspect the sysroot libc"
+    _libs=$(sysroot_symbol_libs)
+    [ -n "$_libs" ] || fail "no libc found in the sysroot: $SYSROOT/lib/libc.so.*"
+    _sig=$(libs_sig)
+    if marker_ok symbols.sig "$_sig" && [ -s "$ZW_DIR/symbols.txt" ]; then return 0; fi
+    _tmp=$ZW_DIR/symbols.txt.tmp.$$
+    for _f in $_libs; do dump_defined_syms "$_f"; done | sort -u > "$_tmp"
+    if [ ! -s "$_tmp" ]; then rm -f "$_tmp"; fail "could not read any symbol from the sysroot libc with readelf"; fi
+    mv "$_tmp" "$ZW_DIR/symbols.txt"
+    echo "$_sig" > "$ZW_DIR/symbols.sig"
+    log "[zigwrap-env] sysroot symbols: $(wc -l < "$ZW_DIR/symbols.txt") from: $(echo $_libs)"
+}
+
+ensure_sysroot_ready() {   # sysroot 側の準備（初回だけ。並列に呼ばれてもロックで1つに絞る）
+    mkdir -p "$ZW_DIR" || fail "cannot create $ZW_DIR (the sysroot must be writable)"
+    # the compiler adds these to its search paths; a sysroot from base.txz does not have them, and lld warns every time
+    mkdir -p "$SYSROOT/usr/local/lib" "$SYSROOT/usr/local/include"
+    if marker_ok fix-symlinks.done "$SYSROOT" && marker_ok fix-scripts.done "$SYSROOT" && marker_ok fix-headers.done "$SYSROOT" \
+       && marker_ok symbols.sig "$(libs_sig)" && [ -s "$ZW_DIR/symbols.txt" ]; then
+        return 0
+    fi
+    echo "zigwrap-env: preparing sysroot $SYSROOT (first use; fixing symlinks and linker scripts, reading libc symbols)" >&2
+    lock_acquire "$ZW_DIR/lock"
+    marker_ok fix-symlinks.done "$SYSROOT" || { ( cd "$SYSROOT" && fix_links ) && echo "$SYSROOT" > "$ZW_DIR/fix-symlinks.done"; }
+    marker_ok fix-scripts.done "$SYSROOT" || { fix_sysroot_scripts && echo "$SYSROOT" > "$ZW_DIR/fix-scripts.done"; }
+    marker_ok fix-headers.done "$SYSROOT" || { fix_sysroot_headers && echo "$SYSROOT" > "$ZW_DIR/fix-headers.done"; }
+    ensure_symbols
+    lock_release "$ZW_DIR/lock"
+}
+
+has_sym() {   # $1=シンボル。sysroot があればその libc 群が定義しているか、無ければ（Linux）リンクのプローブ
+    if [ -n "$SYSROOT" ]; then
+        grep -qxF -- "$1" "$ZW_DIR/symbols.txt"
+    else
+        probe_link "$1"
+    fi
+}
+
+shim_syms() {   # $1=shim名 $2=provides|requires。シンボル名を1行ずつ出力
+    _f=$SHIM_DIR/$1/$2.txt
+    [ -f "$_f" ] && sed 's/#.*//' "$_f" | tr -s ' \t' '\n\n' | sed '/^$/d'
+    return 0
+}
+
+shim_needed() {   # $1=shim名。戻り値 0=src を有効にする（理由は NEED_REASON） 1=不要 2=判定できない
+    # probe.c があれば、それを target 向けにリンクしてみる。リンクできれば不要（コンパイラ側のシンボルなど、libc の外のもの用）
+    if [ -f "$SHIM_DIR/$1/probe.c" ]; then
+        _exe=$PCACHE/probe-$1.$$
+        if bcc -fno-sanitize=undefined "$SHIM_DIR/$1/probe.c" -o "$_exe" >/dev/null 2>&1; then rm -f "$_exe"; return 1; fi
+        rm -f "$_exe"; NEED_REASON=" (probe.c does not link)"
+        return 0
+    fi
+    _syms=$(shim_syms "$1" provides)
+    [ -n "$_syms" ] || return 2
+    if [ -z "$SYSROOT" ] && ! probe_sane; then return 2; fi
+    for _r in $(shim_syms "$1" requires); do
+        has_sym "$_r" || { log "[zigwrap-env] shim '$1' not applicable: requires $_r"; return 1; }
+    done
+    _miss=""; _have=""
+    for _s in $_syms; do
+        if has_sym "$_s"; then _have="$_have $_s"; else _miss="$_miss $_s"; fi
+    done
+    [ -n "$_miss" ] || return 1
+    if [ -n "$_have" ]; then
+        fail "shim '$1' provides symbols that the sysroot libc already has ($_have ) together with missing ones ($_miss ). Split it so that each shim defines only missing symbols."
+    fi
+    NEED_REASON=$_miss
+    return 0
+}
+
+
+
+usage() { sed -n '2,/^$/p' "$SELF" | sed 's/^# \{0,1\}//'; }
+
+list_shims() {
+    for d in "$SHIM_DIR"/*/; do
+        [ -d "$d" ] || continue
+        desc=""
+        [ -f "${d}README.md" ] && desc=$(head -1 "${d}README.md")
+        printf '%-28s %s\n' "$(basename "$d")" "$desc"
+    done
+}
+
+# ---- サブコマンドと自分のオプション ----
+MODE=print; SUB=""
+case "$1" in
+    -h|--help)    usage; exit 0 ;;
+    --list-shims) list_shims; exit 0 ;;
+    --clean)      rm -rf "$CACHE_ROOT"; echo "zigwrap-env: removed $CACHE_ROOT"; exit 0 ;;
+    run)          MODE=run; shift ;;
+    cc|c++)       MODE=cc; SUB=$1; shift ;;
+esac
+
+FORMAT=sh; SHIMS=$ZIGWRAP_SHIMS; FORCE=""
+OPT_TARGET=""; OPT_SYSROOT=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --)         shift; break ;;
+        --force)    FORCE=1 ;;
+        --format=*) FORMAT=${1#--format=} ;;
+        --shims=*)  SHIMS=${1#--shims=} ;;
+        -h|--help)  usage; exit 0 ;;
+        -target|--target|--sysroot)
+            # cc/run では、これらは「コマンドの引数」なので、ここでは消費しない
+            [ "$MODE" = print ] || break
+            [ $# -ge 2 ] || fail "$1 needs an argument"
+            case "$1" in --sysroot) OPT_SYSROOT=$2 ;; *) OPT_TARGET=$2 ;; esac
+            shift ;;
+        --target=*)  [ "$MODE" = print ] || break; OPT_TARGET=${1#--target=} ;;
+        --sysroot=*) [ "$MODE" = print ] || break; OPT_SYSROOT=${1#--sysroot=} ;;
+        *)
+            [ "$MODE" = print ] && fail "unknown option: $1 (see --help)"
+            break ;;
+    esac
+    shift
+done
+
+case "$FORMAT" in sh|zig-args|json) ;; *) fail "unknown --format: $FORMAT" ;; esac
+
+# ---- 引数のスキャン（target、sysroot、リンクするか） ----
+TARGET=$ZIGWRAP_TARGET; SYSROOT=$ZIGWRAP_SYSROOT
+TARGET_SEEN=""; SYSROOT_SEEN=""
+STOP_BEFORE_LINK=0   # -c -S -E など（リンクまで進まない）
+RELOCATABLE=0        # -r（部分リンク）
+HAS_INPUT=0          # 入力ファイル（ヘッダー以外）が1つ以上ある
+next=""
+LNAMES=""
+HAS_C=""; HAS_O=""; HAS_SHARED=""; HDR_INPUT=""
+scan() {
+    for arg; do
+        if [ -n "$next" ]; then
+            case "$next" in
+                target)  TARGET=$arg ;;
+                sysroot) SYSROOT=$arg ;;
+            esac
+            next=""
+            continue
+        fi
+        case "$arg" in
+            -c|-S|-E|-M|-MM|-fsyntax-only|--analyze|-emit-ast|-precompile)
+                STOP_BEFORE_LINK=1; [ "$arg" = -c ] && HAS_C=1 ;;
+            -shared)     HAS_SHARED=1 ;;
+            -r|-Wl,-r|-Wl,--relocatable|--relocatable)
+                RELOCATABLE=1 ;;
+            -target)     next=target; TARGET_SEEN=1 ;;
+            --target=*)  TARGET=${arg#--target=}; TARGET_SEEN=1 ;;
+            -Dtarget=*)
+                # zig build のオプション。cc/c++ では普通のマクロ定義（-Dtarget=x86 など）なので見ない
+                [ "$MODE" = cc ] || TARGET=${arg#-Dtarget=} ;;
+            --sysroot)   next=sysroot; SYSROOT_SEEN=1 ;;
+            --sysroot=*) SYSROOT=${arg#--sysroot=}; SYSROOT_SEEN=1 ;;
+            # 次の引数を値として取るオプション（その値を入力ファイルと誤認しないため）
+            -o)          next=skip; HAS_O=1 ;;
+            -MF|-MT|-MQ|-I|-isystem|-iquote|-idirafter|-include|-imacros|-D|-U|-L|-l|-x|-z|-T|-e|-u|-Xclang|-Xlinker|-Xpreprocessor|-Xassembler|-isysroot|-iprefix|-iwithprefix|-working-directory|-mllvm|-rpath|--rpath|-rpath-link|-soname|-dynamic-linker|--dynamic-linker|-MJ|-include-pch)
+                next=skip ;;
+            -l?*)        LNAMES="$LNAMES ${arg#-l}" ;;   # -lNAME（FreeBSD では sysroot の実体を直接渡すのに使う）
+            -)           HAS_INPUT=1 ;;
+            @*)          HAS_INPUT=1 ;;   # レスポンスファイル（中身は読まない）
+            -*)          ;;
+            *.h|*.hh|*.hpp|*.hxx|*.H) [ -n "$HDR_INPUT" ] || HDR_INPUT=$arg ;;
+            *.pch|*.gch) ;;
+            *)           HAS_INPUT=1 ;;
+        esac
+    done
+}
+scan $ZIGWRAP_EXTRA_FLAGS
+scan "$@"
+[ -n "$next" ] && fail "option needs an argument"
+[ -n "$OPT_TARGET" ] && TARGET=$OPT_TARGET
+[ -n "$OPT_SYSROOT" ] && SYSROOT=$OPT_SYSROOT
+
+# sysroot は絶対パス（シンボリックリンクを解決した物理パス）にそろえる。
+# リンカスクリプトの書き換えと $SYSROOT$SYSROOT の相対リンクが、この形を前提にしているため。
+if [ -n "$SYSROOT" ]; then
+    [ -d "$SYSROOT" ] || fail "sysroot is not a directory: $SYSROOT"
+    SYSROOT=$(cd "$SYSROOT" && pwd -P) || fail "cannot enter sysroot: $SYSROOT"
+    # ホスト自身のライブラリ置き場と紛らわしい場所は、リンカスクリプトの書き換えが曖昧になるので断る
+    case "$SYSROOT" in
+        /|/lib|/lib/*|/usr|/usr/lib|/usr/lib/*) fail "sysroot must not be / or inside /lib, /usr/lib: $SYSROOT" ;;
+    esac
+fi
+
+IS_LINK=0
+if [ "$STOP_BEFORE_LINK" -eq 0 ] && [ "$RELOCATABLE" -eq 0 ] && [ "$HAS_INPUT" -eq 1 ]; then
+    IS_LINK=1
+fi
+
+# ---- target が無いとき ----
+if [ -z "$TARGET" ]; then
+    case "$MODE" in
+        print) fail "target is required (-target <triple>, or ZIGWRAP_TARGET)" ;;
+        cc)
+            log "[zigwrap-env] no target: running zig $SUB as is"
+            exec zig "$SUB" $ZIGWRAP_EXTRA_FLAGS "$@" ;;
+        run)
+            warn "no target found (-target / -Dtarget= / ZIGWRAP_TARGET); running without a plan"
+            [ $# -gt 0 ] || fail "no command given after --"
+            exec "$@" ;;
+    esac
+fi
+
+case "$TARGET" in
+    *freebsd*) OS=freebsd ;;
+    *linux*)   OS=linux ;;
+    *)         OS=other ;;
+esac
+
+# ---- 方針のチェック ----
+case "$OS" in
+    freebsd)
+        if [ -z "$SYSROOT" ] && [ -z "$ZIGWRAP_ALLOW_NO_SYSROOT" ]; then
+            echo "zigwrap-env: FreeBSD target ($TARGET) requires --sysroot (real headers/libs of the target release)." >&2
+            fail "set ZIGWRAP_ALLOW_NO_SYSROOT=1 to build without it (headers and symbols may mismatch)."
+        fi ;;
+    linux)
+        [ -n "$SYSROOT" ] && fail "--sysroot is not supported for Linux targets (zig's bundled glibc stubs are used)." ;;
+esac
+
+# ---- キーとキャッシュの置き場 ----
+TS=$(printf '%s|%s' "$TARGET" "$SYSROOT" | cksum | cut -d' ' -f1)
+KEY=$(printf '%s|%s|%s|%s|%s|%s|%s' "$TARGET" "$SYSROOT" "$SHIMS" "$ZIGWRAP_SYSROOT_LIBS" "$ZIGWRAP_NO_ISYSTEM" "${ZIGWRAP_AUTO_SHIMS:-1}" "x" | cksum | cut -d' ' -f1)
+PLAN=$CACHE_ROOT/plans/$KEY.sh
+ZW_DIR=$SYSROOT/zigwrap
+
+ZIG_BIN=$(command -v zig 2>/dev/null)
+plan_valid() {
+    [ -z "$FORCE" ] || return 1
+    [ -f "$PLAN" ] || return 1
+    [ "$SELF" -nt "$PLAN" ] && return 1
+    [ -n "$ZIG_BIN" ] && [ "$ZIG_BIN" -nt "$PLAN" ] && return 1   # zig の更新（glibc スタブの内容が変わりうる）
+    if [ -d "$SHIM_DIR" ] && [ -n "$(find "$SHIM_DIR" -newer "$PLAN" 2>/dev/null | head -1)" ]; then
+        return 1
+    fi
+    if [ -n "$SYSROOT" ]; then
+        # sysroot の準備（マーカー）が消えていたり、libc が差し替わっていたら作り直す
+        marker_ok fix-symlinks.done "$SYSROOT" && marker_ok fix-scripts.done "$SYSROOT" && marker_ok fix-headers.done "$SYSROOT" || return 1
+        for _n in c sys thr m $ZIGWRAP_SYSROOT_LIBS; do
+            [ -n "$(find "$SYSROOT/lib" "$SYSROOT/usr/lib" "$SYSROOT/usr/local/lib" -name "lib$_n.so.*" -newer "$PLAN" 2>/dev/null | head -1)" ] && return 1
+        done
+    fi
+    return 0
+}
+
+# ---- 出力（print モード） ----
+json_array() { sep=""; printf '['; for x in "$@"; do printf '%s"%s"' "$sep" "$x"; sep=", "; done; printf ']'; }
+
+emit() {
+    . "$PLAN"
+    log "[zigwrap-env] active shims: ${P_ACTIVE_SHIMS:-(none)}"
+    case "$FORMAT" in
+        sh)
+            printf "export ZIGWRAP_LIBC_FILE='%s'\n"    "$P_LIBC_FILE"
+            printf "export ZIGWRAP_SHIM_OBJECTS='%s'\n" "$P_SHIM_OBJECTS"
+            printf "export ZIGWRAP_COMPILE_ARGS='%s'\n" "$P_COMPILE_ARGS"
+            printf "export ZIGWRAP_LINK_ARGS='%s'\n"    "$P_LINK_ARGS" ;;
+        zig-args)
+            [ -n "$P_LIBC_FILE" ] && printf -- '--libc %s ' "$P_LIBC_FILE"
+            printf '%s\n' "$P_SHIM_OBJECTS" ;;
+        json)
+            printf '{"libc_file": "%s", "shim_objects": ' "$P_LIBC_FILE"; json_array $P_SHIM_OBJECTS
+            printf ', "compile_args": ';  json_array $P_COMPILE_ARGS
+            printf ', "link_args": ';     json_array $P_LINK_ARGS
+            printf ', "active_shims": ';  json_array $P_ACTIVE_SHIMS
+            printf '}\n' ;;
+    esac
+}
+
+# ---- 計画の作成（キャッシュが無いときだけ） ----
+fix_links() {
+    find . -type l -lname '/*' | while IFS= read -r link; do
+        t=$(readlink "$link")
+        dir=$(dirname "$link")
+        dir=${dir#./}
+        [ "$dir" = "." ] && dir=""
+        up=""
+        if [ -n "$dir" ]; then
+            oldifs=$IFS; IFS=/
+            for _ in $dir; do up="../$up"; done
+            IFS=$oldifs
+        fi
+        new="${up}${t#/}"
+        log "$link: $t -> $new"
+        ln -sfn "$new" "$link"
+    done
+}
+
+fix_sysroot_scripts() {
+    # sysroot の usr/lib/libc.so などは、実体の ELF ではなくリンカスクリプトで、
+    # 中身が /lib/libc.so.7 のような絶対パスになっている。
+    # lld はこれを次のように解決する。
+    #   --sysroot が渡る経路（zig cc）:          sysroot を前置して探す
+    #   --sysroot が渡らない経路（zig build-exe）: そのままのパスで探す
+    # そのままだと後者でホスト（15.1）の /lib/libc.so.7 が使われ、11 のヘッダーでコンパイルした
+    # コードが新しい stat/fstat（FBSD_1.5）にリンクされて、実行時に壊れる。
+    # そこで、スクリプトの絶対パスを sysroot 込みのパスに書き換え（前者の経路では前置されて
+    # $SYSROOT$SYSROOT/... になる）、そのパスも解決できるよう $SYSROOT$SYSROOT から
+    # $SYSROOT への相対リンクを作る。どちらの経路でも sysroot の libc に解決される。
+    # 元のファイルは *.orig に残す。何度呼んでも安全。
+    for f in "$SYSROOT"/usr/lib/*.so "$SYSROOT"/lib/*.so; do
+        [ -f "$f" ] || continue
+        [ -L "$f" ] && continue
+        head -c 4 "$f" | grep -q 'ELF' && continue            # 実物の ELF は対象外
+        grep -q '^GROUP' "$f" || grep -q '^INPUT' "$f" || continue
+        grep -qF -- "$SYSROOT" "$f" && continue                   # すでに直してある
+        [ -f "$f.orig" ] || cp "$f" "$f.orig"
+        sed -e "s#\([ (	]\)/lib/#\1$SYSROOT/lib/#g" \
+            -e "s#\([ (	]\)/usr/lib/#\1$SYSROOT/usr/lib/#g" \
+            -e "s#\([ (	]\)/usr/local/lib/#\1$SYSROOT/usr/local/lib/#g" \
+            "$f.orig" > "$f.new" && mv -f "$f.new" "$f" && log "fixed linker script: $f"
+    done
+    # lld は --sysroot 指定時にスクリプト内の絶対パスへ sysroot を前置するので、
+    # 前置後のパス（$SYSROOT$SYSROOT/...）も解決できるよう、相対リンクを1つ作る
+    d=$(dirname "$SYSROOT"); d=${d#/}
+    up=""; oldifs=$IFS; IFS=/
+    for _ in $d; do up="../$up"; done
+    IFS=$oldifs
+    up=${up%/}; [ -n "$up" ] || up=.      # sysroot が /x のような浅いパスのとき up は空
+    mkdir -p "$SYSROOT$(dirname "$SYSROOT")"
+    ln -sfn "$up" "$SYSROOT$SYSROOT"
+}
+
+fix_sysroot_headers() {
+    # FreeBSD 9.x - 10.x declare stack_t's ss_sp as "char *"; POSIX (and FreeBSD 11 and later) say "void *".
+    # C++ code that assigns a void * to it (V8's platform-posix.cc) then fails to compile. Same size, so it is safe to fix.
+    # The original goes to *.orig. Safe to call again.
+    for f in $(grep -rlE 'char[[:space:]]*\*[[:space:]]*ss_sp;' "$SYSROOT/usr/include" 2>/dev/null); do
+        [ -f "$f.orig" ] || cp -p "$f" "$f.orig"
+        sed -E 's/char[[:space:]]*\*[[:space:]]*ss_sp;/void *ss_sp;/' "$f.orig" > "$f.new" && mv -f "$f.new" "$f" && log "fixed ss_sp type: $f"
+    done
+    return 0
+}
+
+write_libc_file() {   # $1=出力txt $2=include_dir
+    [ -f "$1" ] && return 0
+    mkdir -p "$(dirname "$1")"
+    cat > "$1.tmp.$$" <<EOF
+include_dir=$2
+sys_include_dir=$SYSROOT/usr/include
+crt_dir=$SYSROOT/usr/lib
+msvc_lib_dir=
+kernel32_lib_dir=
+gcc_dir=
+darwin_sdk_dir=
+EOF
+    mv -f "$1.tmp.$$" "$1"
+}
+
+# shim を含まない zig cc（プローブと shim のビルド用）
+bcc() {
+    if [ -n "$BASE_LIBC" ]; then
+        ZIG_LIBC=$BASE_LIBC zig cc -target "$TARGET" ${SYSROOT:+--sysroot="$SYSROOT"} $ISYSTEM "$@"
+    else
+        env -u ZIG_LIBC zig cc -target "$TARGET" ${SYSROOT:+--sysroot="$SYSROOT"} $ISYSTEM "$@"
+    fi
+}
+
+probe_link() {   # $1=シンボル。0 = target の libc にリンクで解決できる
+    c=$PCACHE/probe.$$.c
+    printf 'extern void %s(void);\nvoid *zigwrap_probe(void) { return (void *)&%s; }\n' "$1" "$1" > "$c"
+    bcc -fno-sanitize=undefined -shared -Wl,--no-undefined "$c" -o "$c.so" >/dev/null 2>&1
+    r=$?
+    rm -f "$c" "$c.so"
+    return $r
+}
+probe_sane() {   # 判定そのものが当てになるか（存在しない名前がリンクできてしまわないか）
+    f=$PCACHE/probe-sane
+    if [ ! -f "$f" ]; then
+        if probe_link zigwrap_definitely_missing_symbol; then r=broken; else r=ok; fi
+        echo "$r" > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
+    fi
+    [ "$(cat "$f")" = ok ]
+}
+
+shim_os_ok() {
+    case "$1" in
+        *-linux*)   [ "$OS" = linux ] ;;
+        *-freebsd*) [ "$OS" = freebsd ] ;;
+        *)          return 0 ;;
+    esac
+}
+
+build_merged_headers() {   # $1=出力ディレクトリ。有効な shim の include/ を、ヘッダーごとに1つの転送ヘッダーにまとめる
+    # shim のヘッダーは断片。同じ名前（unistd.h など）を複数の shim が持っていてよい。できあがる転送ヘッダーは
+    #   [prelude の断片] -> #include_next <本物>（あれば） -> [通常の断片]
+    # の順。断片の先頭行の印で扱いが変わる:
+    #   zigwrap:prelude  本物より前に入れる（本物が必要な #include を持っていないとき: sys/umtx.h）
+    #   zigwrap:replace  本物を使わない（本物が #error のとき: malloc.h）
+    # 本物があるのは、sysroot の usr/include にあるとき（sysroot が無ければ常にあるとみなす）。
+    out=$1
+    tmp=$out.tmp.$$
+    m=$tmp.m
+    mkdir -p "$tmp" "$m"
+    for name in $ACTIVE_INC; do
+        d=$SHIM_DIR/$name/include
+        [ -d "$d" ] || continue
+        for f in $(cd "$d" && find . -type f | sed 's|^\./||'); do
+            mkdir -p "$m/pre/$(dirname "$f")" "$m/post/$(dirname "$f")" "$m/rep/$(dirname "$f")" "$tmp/$(dirname "$f")"
+            line="#include \"$d/$f\""
+            case "$(head -n 1 "$d/$f")" in
+                *zigwrap:prelude*) echo "$line" >> "$m/pre/$f"; : >> "$m/post/$f" ;;
+                *zigwrap:replace*) echo "$line" >> "$m/post/$f"; : > "$m/rep/$f" ;;
+                *)                 echo "$line" >> "$m/post/$f" ;;
+            esac
+        done
+    done
+    for f in $(cd "$m/post" && find . -type f | sed 's|^\./||'); do
+        {
+            cat "$m/pre/$f" 2>/dev/null
+            if [ ! -e "$m/rep/$f" ] && { [ -z "$SYSROOT" ] || [ -e "$SYSROOT/usr/include/$f" ]; }; then
+                echo "#include_next <$f>"
+            fi
+            cat "$m/post/$f"
+        } > "$tmp/$f"
+    done
+    rm -rf "$m"
+    if [ -d "$out" ]; then rm -rf "$tmp"; else mv "$tmp" "$out" 2>/dev/null || rm -rf "$tmp"; fi
+}
+
+generate_plan() {
+    tgt_tag=$(printf '%s' "$TARGET" | tr -c 'A-Za-z0-9._-' '_')
+    sr_tag=nosr; [ -n "$SYSROOT" ] && sr_tag=sr
+    PCACHE=$CACHE_ROOT/probes/$TS
+    mkdir -p "$PCACHE" "$CACHE_ROOT/plans"
+
+    ISYSTEM=""
+    if [ -n "$SYSROOT" ] && [ -z "$ZIGWRAP_NO_ISYSTEM" ]; then
+        ISYSTEM="-isystem $SYSROOT/usr/include -isystem $SYSROOT/usr/local/include"
+    fi
+
+    # 1. shim なしの基本設定（プローブと shim のビルド用）
+    BASE_LIBC=""
+    if [ "$OS" = freebsd ] && [ -n "$SYSROOT" ]; then
+        mkdir -p "$CACHE_ROOT/include/none"
+        BASE_LIBC=$CACHE_ROOT/libc/base-$TS.txt
+        write_libc_file "$BASE_LIBC" "$CACHE_ROOT/include/none"
+        ensure_sysroot_ready
+    fi
+
+    # 2. 有効な shim を決める
+    #    ZIGWRAP_SHIMS に名前があるもの: include/ は常に有効、src/ は provides で要否判定
+    #    それ以外（ZIGWRAP_AUTO_SHIMS=0 でない限り全 shim）: src/ だけを provides で要否判定
+    ACTIVE_INC=""; ACTIVE_SRC=""
+    ALL_SHIMS=$(for d in "$SHIM_DIR"/*/; do [ -d "$d" ] && basename "$d"; done)
+    CANDIDATES=$SHIMS
+    if [ "${ZIGWRAP_AUTO_SHIMS:-1}" != 0 ]; then
+        for n in $ALL_SHIMS; do
+            case " $SHIMS " in *" $n "*) ;; *) CANDIDATES="$CANDIDATES $n" ;; esac
+        done
+    fi
+    for name in $CANDIDATES; do
+        [ -d "$SHIM_DIR/$name" ] || fail "shim not found: $SHIM_DIR/$name"
+        shim_os_ok "$name" || { log "[zigwrap-env] shim skipped (other OS): $name"; continue; }
+        explicit=""; case " $SHIMS " in *" $name "*) explicit=1 ;; esac
+        [ -n "$explicit" ] && [ -d "$SHIM_DIR/$name/include" ] && ACTIVE_INC="$ACTIVE_INC $name"
+        # header だけの shim（src も provides.txt も無い）は、sysroot がその header を1つも持っていなければ（または先頭行に zigwrap:auto があれば）自動で有効にする
+        if [ -z "$explicit" ] && [ -n "$SYSROOT" ] && [ -d "$SHIM_DIR/$name/include" ] && [ ! -d "$SHIM_DIR/$name/src" ] && [ ! -f "$SHIM_DIR/$name/provides.txt" ]; then
+            _none=1
+            for _h in $(cd "$SHIM_DIR/$name/include" && find . -type f | sed 's|^\./||'); do
+                [ -e "$SYSROOT/usr/include/$_h" ] && _none=0
+                head -n 1 "$SHIM_DIR/$name/include/$_h" | grep -q 'zigwrap:auto' && _none=1 && break   # 常に有効にしてよい断片
+            done
+            [ "$_none" = 1 ] && { ACTIVE_INC="$ACTIVE_INC $name"; warn "shim '$name' enabled: the sysroot lacks its header(s)"; }
+        fi
+        [ -d "$SHIM_DIR/$name/src" ] || continue
+        NEED_REASON=""
+        shim_needed "$name"; rc=$?
+        case $rc in
+            0) ACTIVE_SRC="$ACTIVE_SRC $name"
+               # libc が持っていない関数の宣言は、ヘッダーにもまず無い。zig が自分でビルドする libc++ も
+               # それを使う（copy_file_range など）ので、実装が要るときはヘッダーも有効にする
+               case " $ACTIVE_INC " in *" $name "*) ;; *) [ -d "$SHIM_DIR/$name/include" ] && ACTIVE_INC="$ACTIVE_INC $name" ;; esac
+               warn "shim '$name' enabled: target libc lacks:$NEED_REASON" ;;
+            2) if [ -n "$explicit" ]; then
+                   ACTIVE_SRC="$ACTIVE_SRC $name"
+                   warn "shim '$name' enabled because it was named explicitly, but it cannot be checked against the libc (no provides.txt?): it may shadow a real libc function"
+               else
+                   log "[zigwrap-env] shim skipped (cannot judge, no provides.txt): $name"
+               fi ;;
+            *) log "[zigwrap-env] shim skipped (not needed for this target): $name" ;;
+        esac
+    done
+    ACTIVE=$(printf '%s\n' $ACTIVE_INC $ACTIVE_SRC | sort -u | tr '\n' ' ')
+    dup=$(for n in $ACTIVE_SRC; do shim_syms "$n" provides | sed "s/\$/ $n/"; done | sort | awk '$1==p { print $1, pn, $2 } { p=$1; pn=$2 }')
+    [ -z "$dup" ] || fail "several shims provide the same symbol: $dup"
+
+    # 3. ヘッダー（有効な shim の include/ を転送ヘッダーにまとめて -I で足す。FreeBSD+sysroot では ZIG_LIBC の include_dir にもなる）
+    inc_list=$(
+        for name in $ACTIVE_INC; do
+            [ -d "$SHIM_DIR/$name/include" ] && (cd "$SHIM_DIR/$name/include" && find . -type f | sort | sed "s|^|$name:|")
+        done
+    )
+    COMPILE_ARGS=$ISYSTEM
+    inc_out=$CACHE_ROOT/include/none
+    if [ -n "$inc_list" ]; then
+        inckey=$(printf '%s\n' "$inc_list" | cksum | cut -d' ' -f1)-$TS
+        inc_out=$CACHE_ROOT/include/$inckey
+        [ -d "$inc_out" ] || build_merged_headers "$inc_out"
+        COMPILE_ARGS="$COMPILE_ARGS -I$inc_out"
+    fi
+    LIBC_FILE=""
+    if [ "$OS" = freebsd ] && [ -n "$SYSROOT" ]; then
+        LIBC_FILE=$CACHE_ROOT/libc/final-$TS-$(basename "$inc_out").txt
+        write_libc_file "$LIBC_FILE" "$inc_out"
+    fi
+
+    # 4. shim の実装を target 向けにビルド
+    OBJS=""
+    for name in $ACTIVE_SRC; do
+        sd=$SHIM_DIR/$name
+        [ -d "$sd/src" ] || continue
+        for f in "$sd"/src/*.c; do
+            [ -f "$f" ] || continue
+            obj=$CACHE_ROOT/objects/$TS/$name/$(basename "$f" .c).$tgt_tag.$sr_tag.o
+            if [ ! -f "$obj" ] || [ "$f" -nt "$obj" ]; then
+                echo "zigwrap-env: building shim object $name/$(basename "$f")" >&2
+                mkdir -p "$(dirname "$obj")"
+                tmp=$obj.tmp.$$
+                bcc -O2 -g0 -fPIC -fno-stack-protector -fno-sanitize=undefined \
+                    -c "$f" -o "$tmp" >&2 || { rm -f "$tmp"; fail "shim build failed: $f"; }
+                mv "$tmp" "$obj"
+            fi
+            OBJS="$OBJS $obj"
+        done
+    done
+
+    # 5. リンクに足す引数
+    LINK_ARGS=""
+    if [ "$OS" = freebsd ] && [ -n "$SYSROOT" ]; then
+        LINK_ARGS="-L/usr/lib"   # libkvm など
+        for l in $ZIGWRAP_SYSROOT_LIBS; do
+            for d in usr/lib lib usr/local/lib; do
+                if [ -e "$SYSROOT/$d/lib$l.so" ]; then
+                    LINK_ARGS="$LINK_ARGS $(readlink -f "$SYSROOT/$d/lib$l.so")"
+                    break
+                fi
+            done
+        done
+    fi
+
+    # 6. 計画の書き出し
+    tmp=$PLAN.tmp.$$
+    {
+        printf "P_LIBC_FILE='%s'\n"    "$LIBC_FILE"
+        printf "P_SHIM_OBJECTS='%s'\n" "$(echo $OBJS)"
+        printf "P_COMPILE_ARGS='%s'\n" "$(echo $COMPILE_ARGS)"
+        printf "P_LINK_ARGS='%s'\n"    "$(echo $LINK_ARGS)"
+        printf "P_ACTIVE_SHIMS='%s'\n" "$(echo $ACTIVE)"
+    } > "$tmp"
+    mv "$tmp" "$PLAN"
+}
+
+if ! plan_valid; then
+    mkdir -p "$CACHE_ROOT/locks"
+    lock_acquire "$CACHE_ROOT/locks/$KEY"
+    plan_valid || generate_plan      # 待っている間に他のプロセスが作っていたら、作らない
+    lock_release "$CACHE_ROOT/locks/$KEY"
+fi
+
+# ---- 実行 ----
+case "$MODE" in
+    print)
+        emit ;;
+    run)
+        [ $# -gt 0 ] || fail "no command given after --"
+        . "$PLAN"
+        export ZIGWRAP_LIBC_FILE="$P_LIBC_FILE" ZIGWRAP_SHIM_OBJECTS="$P_SHIM_OBJECTS" \
+               ZIGWRAP_COMPILE_ARGS="$P_COMPILE_ARGS" ZIGWRAP_LINK_ARGS="$P_LINK_ARGS"
+        # ZIG_LIBC は、ホスト向けのステップにも効いてしまうので、ここでは設定しない
+        log "[zigwrap-env run] target=$TARGET sysroot=$SYSROOT shims=${P_ACTIVE_SHIMS:-(none)}"
+        if [ -n "$ZIGWRAP_DRY_RUN" ]; then
+            echo "ZIGWRAP_LIBC_FILE=$P_LIBC_FILE"
+            echo "ZIGWRAP_SHIM_OBJECTS=$P_SHIM_OBJECTS"
+            echo "command: $*"
+            exit 0
+        fi
+        exec "$@" ;;
+    cc)
+        . "$PLAN"
+        # target / sysroot がコマンドラインに無く、環境変数だけにあるときは、zig にも渡す
+        TARGET_ARG=""; SYSROOT_ARG=""
+        [ -z "$TARGET_SEEN" ] && TARGET_ARG="-target $TARGET"
+        [ -n "$SYSROOT" ] && [ -z "$SYSROOT_SEEN" ] && SYSROOT_ARG="--sysroot=$SYSROOT"
+        if [ -n "$P_LIBC_FILE" ]; then export ZIG_LIBC=$P_LIBC_FILE; else unset ZIG_LIBC; fi
+        # zig cc fails on "-c header" (it tries to link the result). Make it a precompiled header, as gcc/clang do.
+        if [ -n "$HAS_C" ] && [ -n "$HDR_INPUT" ] && [ "$HAS_INPUT" -eq 0 ]; then
+            case "$SUB:$HDR_INPUT" in c++:*|*:*.hh|*:*.hpp|*:*.hxx|*:*.H) _hx=c++-header ;; *) _hx=c-header ;; esac
+            set -- -x "$_hx" "$@"; _n=$#
+            while [ "$_n" -gt 0 ]; do [ "$1" = -c ] || set -- "$@" "$1"; shift; _n=$((_n - 1)); done
+            [ -n "$HAS_O" ] || set -- "$@" -o "$HDR_INPUT.gch"
+        fi
+        # clang rejects -pie / -fPIE together with -shared (gcc ignores them)
+        if [ -n "$HAS_SHARED" ]; then
+            _n=$#
+            while [ "$_n" -gt 0 ]; do
+                case "$1" in -pie|-fPIE|-fpie) ;; *) set -- "$@" "$1" ;; esac
+                shift; _n=$((_n - 1))
+            done
+        fi
+        # gcc compatibility for Linux targets.
+        #  - pkg-config hides the system dirs (-I/usr/include, -L/usr/lib/...), which gcc searches by itself but zig cc does not.
+        #    Add the host dirs with the lowest priority (-idirafter), so that zig's own glibc headers still win.
+        #  - clang warns more than gcc, which breaks -Werror builds.
+        GCC_COMPAT=""; HOST_LIBS=""
+        if [ "$OS" = linux ]; then
+            # GCC_COMPAT="-Wno-missing-field-initializers"
+            if [ -z "$ZIGWRAP_NO_HOST_DIRS" ] && [ "$(uname -s)" = Linux ]; then
+                _m=$(uname -m)
+                case "$TARGET" in "$_m"-*)
+                    for _d in /usr/include/$_m-linux-gnu /usr/include /usr/local/include; do
+                        [ -d "$_d" ] && P_COMPILE_ARGS="$P_COMPILE_ARGS -idirafter $_d"
+                    done
+                    for _d in /usr/lib/$_m-linux-gnu /usr/lib64 /usr/lib /usr/local/lib; do
+                        [ -d "$_d" ] && HOST_LIBS="$HOST_LIBS -L$_d"
+                    done ;;
+                esac
+            fi
+        fi
+        if [ "$IS_LINK" -eq 1 ]; then
+            kind=link
+            # After -Bdynamic, zig cc does not fall back from lib$NAME.so to lib$NAME.a (gcc does). Where only the .a
+            # exists (Debian's liblcms2_threaded.a), pass the .a itself. zig's own libc libraries are left alone.
+            if [ "$OS" = linux ]; then
+                _dirs=""; _prev=""
+                for _a; do
+                    [ "$_prev" = -L ] && _dirs="$_dirs $_a"
+                    case "$_a" in -L?*) _dirs="$_dirs ${_a#-L}" ;; esac
+                    _prev=$_a
+                done
+                _dirs="$_dirs $(echo "$LIBRARY_PATH" | tr : ' ') $(echo "$HOST_LIBS" | sed 's/-L//g')"
+                _n=$#
+                while [ "$_n" -gt 0 ]; do
+                    _a=$1; shift; _n=$((_n - 1))
+                    case "$_a" in
+                        -l?*) _l=${_a#-l}
+                              case " c m pthread dl rt util resolv gcc_s gcc gcc_eh stdc++ c++ c++abi unwind " in
+                                  *" $_l "*) ;;
+                                  *) _so=""; _ar=""
+                                     for _d in $_dirs; do
+                                         [ -e "$_d/lib$_l.so" ] && { _so=1; break; }
+                                         [ -z "$_ar" ] && [ -f "$_d/lib$_l.a" ] && _ar=$_d/lib$_l.a
+                                     done
+                                     [ -z "$_so" ] && [ -n "$_ar" ] && _a=$_ar ;;
+                              esac ;;
+                    esac
+                    set -- "$@" "$_a"
+                done
+            fi
+            # zig は FreeBSD の -lexecinfo や -lutil を自前のスタブとして扱い、実体を探しに行かない（backtrace などが undefined になる）。
+            # sysroot に実体があるときは、そのパスを直接渡す（ZIGWRAP_SYSROOT_LIBS と同じ。-l に書かれたものは自動）
+            AUTO_LIBS=""
+            if [ "$OS" = freebsd ] && [ -n "$SYSROOT" ]; then
+                for _n in $LNAMES; do
+                    case " c m pthread " in *" $_n "*) continue ;; esac
+                    for _d in usr/lib lib usr/local/lib; do
+                        if [ -e "$SYSROOT/$_d/lib$_n.so" ]; then AUTO_LIBS="$AUTO_LIBS $(readlink -f "$SYSROOT/$_d/lib$_n.so")"; break; fi
+                    done
+                done
+            fi
+            # Linux: libraries built on the host reference newer glibc symbols, so lld must not reject them.
+            # LIBRARY_PATH is a gcc feature that zig cc ignores, so turn it into -L.
+            LINUX_LINK=""
+            if [ "$OS" = linux ]; then
+                LINUX_LINK="-Wl,--allow-shlib-undefined"
+                oldifs=$IFS; IFS=:
+                for _d in $LIBRARY_PATH; do [ -n "$_d" ] && LINUX_LINK="$LINUX_LINK -L$_d"; done
+                IFS=$oldifs
+                LINUX_LINK="$LINUX_LINK $HOST_LIBS"
+            fi
+            cmd="zig $SUB $TARGET_ARG $SYSROOT_ARG $P_COMPILE_ARGS $ZIGWRAP_EXTRA_FLAGS $P_SHIM_OBJECTS $P_LINK_ARGS $AUTO_LIBS $LINUX_LINK"
+        else
+            kind=compile
+            cmd="zig $SUB $TARGET_ARG $SYSROOT_ARG $P_COMPILE_ARGS $ZIGWRAP_EXTRA_FLAGS"
+        fi
+        log "[zigwrap $kind] $cmd $*"
+        if [ -n "$ZIGWRAP_DRY_RUN" ]; then
+            echo "[zigwrap $kind] $cmd $* $GCC_COMPAT"
+            exit 0
+        fi
+        exec $cmd "$@" $GCC_COMPAT ;;
+esac

@@ -1,0 +1,13 @@
+#!/bin/sh
+# zigwrap - zig cc / zig c++ の薄いラッパー。実体は zigwrap-env（スキャンも計画も実行もそちら）
+case "$0" in
+    */*) SELF=$0 ;;
+    *)   SELF=$(command -v "$0") ;;
+esac
+SELF=$(readlink -f "$SELF" 2>/dev/null || printf '%s' "$SELF")
+ENVTOOL=${ZIGWRAP_ENV:-$(dirname "$SELF")/zigwrap-env}
+
+case "$1" in
+    cc|c++) sub=$1; shift; exec "$ENVTOOL" "$sub" -- "$@" ;;
+    *)      exec zig "$@" ;;
+esac

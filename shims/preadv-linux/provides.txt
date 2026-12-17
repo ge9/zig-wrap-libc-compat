@@ -1,0 +1,4 @@
+preadv
+preadv64
+pwritev
+pwritev64
